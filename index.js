@@ -304,6 +304,217 @@ app.get("/api/menu/:id", async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Vendor menu routes (vendors only)
+// ---------------------------------------------------------------------------
+
+const FREE_PLAN_MENU_LIMIT = 3;
+const COUNTED_STATUSES = ["active", "pending", "approved"];
+
+// Match vendorId whether it is stored as an ObjectId or as a string
+const vendorIdValues = (id) =>
+  OBJECT_ID_RE.test(id) ? [new ObjectId(id), id] : [id];
+
+const vendorOnly = [verifyToken, checkNotBlocked, requireRole("vendor")];
+
+// Validate menu item fields. With `partial: true` only provided fields are validated.
+const validateMenuItemBody = (body, { partial = false } = {}) => {
+  const updates = {};
+  const errors = [];
+
+  // `itemName` is accepted as an alias for `name`
+  const rawName = body.name ?? body.itemName;
+  if (rawName !== undefined || !partial) {
+    if (typeof rawName !== "string" || !rawName.trim()) {
+      errors.push("name");
+    } else {
+      updates.name = rawName.trim();
+    }
+  }
+
+  for (const field of ["description", "category", "location", "image"]) {
+    const value = body[field];
+    if (value !== undefined || !partial) {
+      if (typeof value !== "string" || !value.trim()) {
+        errors.push(field);
+      } else {
+        updates[field] = value.trim();
+      }
+    }
+  }
+
+  const rawPrice = body.price;
+  if (rawPrice !== undefined || !partial) {
+    const price =
+      typeof rawPrice === "number"
+        ? rawPrice
+        : typeof rawPrice === "string" && rawPrice.trim() !== ""
+          ? Number(rawPrice)
+          : NaN;
+
+    if (!Number.isFinite(price) || price <= 0) {
+      errors.push("price");
+    } else {
+      updates.price = price;
+    }
+  }
+
+  return { updates, errors };
+};
+
+// Find a menu item by id and make sure it belongs to the logged-in vendor
+async function findOwnedMenuItem(req, res) {
+  const { id } = req.params;
+
+  if (!OBJECT_ID_RE.test(id)) {
+    res.status(400).json({ message: "Invalid menu item ID" });
+    return null;
+  }
+
+  const item = await menuItems.findOne({ _id: new ObjectId(id) });
+  if (!item) {
+    res.status(404).json({ message: "Menu item not found" });
+    return null;
+  }
+
+  const ownerId = item.vendorId?._id ?? item.vendorId;
+  if (!ownerId || String(ownerId) !== req.user.id) {
+    res
+      .status(403)
+      .json({ message: "You do not have permission to modify this menu item" });
+    return null;
+  }
+
+  return item;
+}
+
+// POST /api/vendor/menu — create a menu item (pending approval)
+app.post("/api/vendor/menu", vendorOnly, async (req, res) => {
+  try {
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    const { updates, errors } = validateMenuItemBody(body);
+    if (errors.length > 0) {
+      return res.status(400).json({
+        message: `Missing or invalid required fields: ${errors.join(", ")}`,
+      });
+    }
+
+    const isPremium =
+      String(req.user.subscriptionPlan ?? "").toLowerCase() === "premium";
+
+    // Free plan: limit the number of active/pending/approved items
+    if (!isPremium) {
+      const currentCount = await menuItems.countDocuments({
+        vendorId: { $in: vendorIdValues(req.user.id) },
+        status: { $in: COUNTED_STATUSES },
+      });
+
+      if (currentCount >= FREE_PLAN_MENU_LIMIT) {
+        return res.status(403).json({
+          message: `Free plan allows up to ${FREE_PLAN_MENU_LIMIT} menu items. Upgrade to Premium for unlimited items.`,
+        });
+      }
+    }
+
+    const now = new Date();
+    const newItem = {
+      vendorId: OBJECT_ID_RE.test(req.user.id)
+        ? new ObjectId(req.user.id)
+        : req.user.id,
+      ...updates,
+      status: "pending",
+      featured: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await menuItems.insertOne(newItem);
+
+    res.status(201).json({
+      message: "Menu item created successfully and is pending approval",
+      item: { _id: result.insertedId, ...newItem },
+    });
+  } catch (error) {
+    console.error("Create menu item error:", error);
+    res.status(500).json({ message: "Failed to create menu item" });
+  }
+});
+
+// GET /api/vendor/menu — all items belonging to the logged-in vendor
+app.get("/api/vendor/menu", vendorOnly, async (req, res) => {
+  try {
+    const items = await menuItems
+      .find({ vendorId: { $in: vendorIdValues(req.user.id) } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    res.status(200).json(items);
+  } catch (error) {
+    console.error("Get vendor menu error:", error);
+    res.status(500).json({ message: "Failed to fetch menu items" });
+  }
+});
+
+// PATCH /api/vendor/menu/:id — update an item owned by the vendor
+app.patch("/api/vendor/menu/:id", vendorOnly, async (req, res) => {
+  try {
+    const item = await findOwnedMenuItem(req, res);
+    if (!item) return;
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    const { updates, errors } = validateMenuItemBody(body, { partial: true });
+    if (errors.length > 0) {
+      return res.status(400).json({
+        message: `Invalid values for: ${errors.join(", ")}`,
+      });
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res
+        .status(400)
+        .json({ message: "No valid fields provided to update" });
+    }
+
+    updates.updatedAt = new Date();
+
+    await menuItems.updateOne({ _id: item._id }, { $set: updates });
+
+    res.status(200).json({
+      message: "Menu item updated successfully",
+      item: { ...item, ...updates },
+    });
+  } catch (error) {
+    console.error("Update menu item error:", error);
+    res.status(500).json({ message: "Failed to update menu item" });
+  }
+});
+
+// DELETE /api/vendor/menu/:id — delete an item owned by the vendor
+app.delete("/api/vendor/menu/:id", vendorOnly, async (req, res) => {
+  try {
+    const item = await findOwnedMenuItem(req, res);
+    if (!item) return;
+
+    await menuItems.deleteOne({ _id: item._id });
+
+    res.status(200).json({
+      message: "Menu item deleted successfully",
+      id: item._id,
+    });
+  } catch (error) {
+    console.error("Delete menu item error:", error);
+    res.status(500).json({ message: "Failed to delete menu item" });
+  }
+});
+
 if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
