@@ -96,11 +96,15 @@ export const auth = betterAuth({
 // Used to verify JWTs issued by GET /api/auth/token
 const JWKS = createRemoteJWKSet(new URL("/api/auth/jwks", BASE_URL));
 
+const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // Look up a fresh user document by Better Auth user id
 async function findUserById(id) {
   if (typeof id !== "string" || !id) return null;
 
-  const filter = /^[0-9a-fA-F]{24}$/.test(id)
+  const filter = OBJECT_ID_RE.test(id)
     ? { _id: new ObjectId(id) }
     : { _id: id };
 
@@ -202,6 +206,102 @@ app.get("/", (req, res) => {
     status: "ok",
     message: "Server is running",
   });
+});
+
+// GET /api/menu — approved menu items with optional filters
+app.get("/api/menu", async (req, res) => {
+  try {
+    const { search, category, location, sort, featured } = req.query;
+
+    const filter = { status: "approved" };
+
+    const searchValue = typeof search === "string" ? search.trim() : "";
+    if (searchValue) {
+      const regex = { $regex: escapeRegex(searchValue), $options: "i" };
+      filter.$or = [
+        { name: regex },
+        { itemName: regex },
+        { description: regex },
+        { category: regex },
+      ];
+    }
+
+    const categoryValue = typeof category === "string" ? category.trim() : "";
+    if (categoryValue && categoryValue.toLowerCase() !== "all") {
+      filter.category = {
+        $regex: `^${escapeRegex(categoryValue)}$`,
+        $options: "i",
+      };
+    }
+
+    const locationValue = typeof location === "string" ? location.trim() : "";
+    if (locationValue && locationValue.toLowerCase() !== "all") {
+      filter.location = {
+        $regex: `^${escapeRegex(locationValue)}$`,
+        $options: "i",
+      };
+    }
+
+    if (featured === "true") {
+      filter.featured = true;
+    } else if (featured === "false") {
+      filter.featured = false;
+    }
+
+    let sortOption = { createdAt: -1, _id: -1 };
+    if (sort === "price_asc") {
+      sortOption = { price: 1, _id: -1 };
+    } else if (sort === "price_desc") {
+      sortOption = { price: -1, _id: -1 };
+    }
+
+    const items = await menuItems.find(filter).sort(sortOption).toArray();
+    res.status(200).json(items);
+  } catch (error) {
+    console.error("Get menu error:", error);
+    res.status(500).json({ message: "Failed to fetch menu items" });
+  }
+});
+
+// GET /api/menu/:id — single menu item with vendor info
+app.get("/api/menu/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid menu item ID" });
+    }
+
+    const item = await menuItems.findOne({ _id: new ObjectId(id) });
+    if (!item) {
+      return res.status(404).json({ message: "Menu item not found" });
+    }
+
+    let vendor = null;
+    const rawVendorId = item.vendorId?._id ?? item.vendorId;
+
+    if (rawVendorId) {
+      const vendorId = rawVendorId.toString();
+      const vendorFilter = OBJECT_ID_RE.test(vendorId)
+        ? { _id: new ObjectId(vendorId) }
+        : { _id: rawVendorId };
+
+      vendor = await user.findOne(vendorFilter, {
+        projection: {
+          _id: 1,
+          name: 1,
+          email: 1,
+          businessName: 1,
+          image: 1,
+        },
+      });
+    }
+
+    res.status(200).json({ ...item, vendor });
+  } catch (error) {
+    console.error("Get menu item error:", error);
+    res.status(500).json({ message: "Failed to fetch menu item" });
+  }
 });
 
 if (process.env.NODE_ENV !== "test") {
