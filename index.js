@@ -731,6 +731,92 @@ app.patch("/api/orders/:id/cancel", customerOnly, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Vendor order routes (vendors only)
+// ---------------------------------------------------------------------------
+
+const VENDOR_ORDER_STATUSES = ["accepted", "rejected"];
+
+// GET /api/orders/vendor — orders belonging to the logged-in vendor
+app.get("/api/orders/vendor", vendorOnly, async (req, res) => {
+  try {
+    const vendorOrders = await orders
+      .find({ vendorId: { $in: idValues(req.user.id) } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    res.status(200).json(vendorOrders);
+  } catch (error) {
+    console.error("Get vendor orders error:", error);
+    res.status(500).json({ message: "Failed to fetch orders" });
+  }
+});
+
+// PATCH /api/orders/:id/status — vendor accepts or rejects an own pending order
+app.patch("/api/orders/:id/status", vendorOnly, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+    const { status } = body;
+
+    if (!VENDOR_ORDER_STATUSES.includes(status)) {
+      return res.status(400).json({
+        message: "Invalid order status. Use 'accepted' or 'rejected'",
+      });
+    }
+
+    const order = await orders.findOne({ _id: new ObjectId(id) });
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    const orderVendorId = order.vendorId?._id ?? order.vendorId;
+    if (orderVendorId == null || String(orderVendorId) !== req.user.id) {
+      return res.status(403).json({
+        message: "You do not have permission to update this order",
+      });
+    }
+
+    if (order.status !== "pending") {
+      return res.status(400).json({
+        message: "Only pending orders can be accepted or rejected",
+      });
+    }
+
+    const updatedAt = new Date();
+    const result = await orders.updateOne(
+      {
+        _id: order._id,
+        vendorId: { $in: idValues(req.user.id) },
+        status: "pending",
+      },
+      { $set: { status, updatedAt } },
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        message: "Order has already been processed",
+      });
+    }
+
+    res.status(200).json({
+      message: `Order ${status} successfully`,
+      order: { ...order, status, updatedAt },
+    });
+  } catch (error) {
+    console.error("Update order status error:", error);
+    res.status(500).json({ message: "Failed to update order status" });
+  }
+});
+
 if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
