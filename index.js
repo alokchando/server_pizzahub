@@ -906,6 +906,255 @@ app.patch("/api/profile", profileOnly, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Admin routes (admins only)
+// ---------------------------------------------------------------------------
+
+const adminOnly = [verifyToken, checkNotBlocked, requireRole("admin")];
+
+// Better Auth MongoDB ids are 24-hex ObjectIds. Accept the 32-char
+// alphanumeric ids produced by Better Auth's default id generator as well
+// (used by the memory adapter / id-generating adapters).
+const ADMIN_USER_ID_RE = /^(?:[0-9a-fA-F]{24}|[A-Za-z0-9]{32})$/;
+
+const ADMIN_MENU_STATUS_ALIASES = new Map([
+  ["approved", "approved"],
+  ["approve", "approved"],
+  ["rejected", "rejected"],
+  ["reject", "rejected"],
+  ["inactive", "inactive"],
+]);
+
+// GET /api/admin/stats — summary counts for the admin dashboard
+app.get("/api/admin/stats", adminOnly, async (req, res) => {
+  try {
+    const [users, vendors, customers, menuItemCount, pendingItems, transactionCount] =
+      await Promise.all([
+        user.countDocuments(),
+        user.countDocuments({ role: "vendor" }),
+        user.countDocuments({ role: "customer" }),
+        menuItems.countDocuments(),
+        menuItems.countDocuments({ status: "pending" }),
+        transactions.countDocuments(),
+      ]);
+
+    res.status(200).json({
+      users,
+      vendors,
+      customers,
+      menuItems: menuItemCount,
+      pendingItems,
+      transactions: transactionCount,
+      // Aliases for dashboard clients that use `total*` names
+      totalUsers: users,
+      totalVendors: vendors,
+      totalCustomers: customers,
+      totalMenuItems: menuItemCount,
+      pendingMenuItems: pendingItems,
+      totalTransactions: transactionCount,
+    });
+  } catch (error) {
+    console.error("Admin stats error:", error);
+    res.status(500).json({ message: "Failed to fetch admin stats" });
+  }
+});
+
+// GET /api/admin/users — list users with optional ?search= and ?role= filters
+app.get("/api/admin/users", adminOnly, async (req, res) => {
+  try {
+    const { search, role } = req.query;
+    const filter = {};
+
+    const searchValue = typeof search === "string" ? search.trim() : "";
+    if (searchValue) {
+      const regex = { $regex: escapeRegex(searchValue), $options: "i" };
+      filter.$or = [
+        { name: regex },
+        { email: regex },
+        { businessName: regex },
+      ];
+    }
+
+    const roleValue = typeof role === "string" ? role.trim().toLowerCase() : "";
+    if (roleValue && roleValue !== "all") {
+      filter.role = roleValue;
+    }
+
+    const users = await user
+      .find(filter, { projection: { password: 0 } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    res.status(200).json(users);
+  } catch (error) {
+    console.error("Admin get users error:", error);
+    res.status(500).json({ message: "Failed to fetch users" });
+  }
+});
+
+// PATCH /api/admin/users/:id/block — block/unblock (explicit or toggled)
+app.patch("/api/admin/users/:id/block", adminOnly, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ADMIN_USER_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    if (body.isBlocked !== undefined && typeof body.isBlocked !== "boolean") {
+      return res.status(400).json({ message: "Invalid block status" });
+    }
+
+    const targetUsers = await user
+      .find({ _id: { $in: idValues(id) } }, { projection: { password: 0 } })
+      .toArray();
+    const targetUser = targetUsers[0];
+
+    if (!targetUser) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const isBlocked =
+      typeof body.isBlocked === "boolean"
+        ? body.isBlocked
+        : targetUser.isBlocked !== true;
+
+    const updatedAt = new Date();
+    await user.updateOne(
+      { _id: { $in: idValues(id) } },
+      { $set: { isBlocked, updatedAt } },
+    );
+
+    const updatedUsers = await user
+      .find({ _id: { $in: idValues(id) } }, { projection: { password: 0 } })
+      .toArray();
+    const updatedUser = updatedUsers[0] ?? {
+      ...targetUser,
+      isBlocked,
+      updatedAt,
+    };
+
+    res.status(200).json({
+      message: isBlocked
+        ? "User blocked successfully"
+        : "User unblocked successfully",
+      isBlocked,
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Admin block user error:", error);
+    res.status(500).json({ message: "Failed to update user block status" });
+  }
+});
+
+// GET /api/admin/menu — all menu items regardless of status
+app.get("/api/admin/menu", adminOnly, async (req, res) => {
+  try {
+    const items = await menuItems
+      .find({})
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    res.status(200).json(items);
+  } catch (error) {
+    console.error("Admin get menu error:", error);
+    res.status(500).json({ message: "Failed to fetch menu items" });
+  }
+});
+
+// PATCH /api/admin/menu/:id/status — approve, reject, or mark inactive
+app.patch("/api/admin/menu/:id/status", adminOnly, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid menu item ID" });
+    }
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    const rawStatus = body.status ?? body.action;
+    const normalizedStatus =
+      typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+    const nextStatus = ADMIN_MENU_STATUS_ALIASES.get(normalizedStatus);
+
+    if (!nextStatus) {
+      return res.status(400).json({
+        message:
+          "Invalid menu item status. Use approved, rejected, or inactive",
+      });
+    }
+
+    const item = await menuItems.findOne({ _id: new ObjectId(id) });
+    if (!item) {
+      return res.status(404).json({ message: "Menu item not found" });
+    }
+
+    const updatedAt = new Date();
+    await menuItems.updateOne(
+      { _id: item._id },
+      { $set: { status: nextStatus, updatedAt } },
+    );
+
+    res.status(200).json({
+      message: `Menu item ${nextStatus} successfully`,
+      item: { ...item, status: nextStatus, updatedAt },
+    });
+  } catch (error) {
+    console.error("Admin update menu status error:", error);
+    res.status(500).json({ message: "Failed to update menu item status" });
+  }
+});
+
+// DELETE /api/admin/menu/:id — remove any menu item
+app.delete("/api/admin/menu/:id", adminOnly, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid menu item ID" });
+    }
+
+    const item = await menuItems.findOne({ _id: new ObjectId(id) });
+    if (!item) {
+      return res.status(404).json({ message: "Menu item not found" });
+    }
+
+    await menuItems.deleteOne({ _id: item._id });
+
+    res.status(200).json({
+      message: "Menu item deleted successfully",
+      id: item._id,
+    });
+  } catch (error) {
+    console.error("Admin delete menu item error:", error);
+    res.status(500).json({ message: "Failed to delete menu item" });
+  }
+});
+
+// GET /api/admin/transactions — read-only list of transactions
+app.get("/api/admin/transactions", adminOnly, async (req, res) => {
+  try {
+    const transactionList = await transactions
+      .find({})
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    res.status(200).json(transactionList);
+  } catch (error) {
+    console.error("Admin get transactions error:", error);
+    res.status(500).json({ message: "Failed to fetch transactions" });
+  }
+});
+
 if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
