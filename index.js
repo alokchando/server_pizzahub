@@ -311,9 +311,9 @@ app.get("/api/menu/:id", async (req, res) => {
 const FREE_PLAN_MENU_LIMIT = 3;
 const COUNTED_STATUSES = ["active", "pending", "approved"];
 
-// Match vendorId whether it is stored as an ObjectId or as a string
-const vendorIdValues = (id) =>
-  OBJECT_ID_RE.test(id) ? [new ObjectId(id), id] : [id];
+// Match an id whether it is stored as an ObjectId or as a string
+const idValues = (id) =>
+  OBJECT_ID_RE.test(String(id)) ? [new ObjectId(String(id)), String(id)] : [id];
 
 const vendorOnly = [verifyToken, checkNotBlocked, requireRole("vendor")];
 
@@ -409,7 +409,7 @@ app.post("/api/vendor/menu", vendorOnly, async (req, res) => {
     // Free plan: limit the number of active/pending/approved items
     if (!isPremium) {
       const currentCount = await menuItems.countDocuments({
-        vendorId: { $in: vendorIdValues(req.user.id) },
+        vendorId: { $in: idValues(req.user.id) },
         status: { $in: COUNTED_STATUSES },
       });
 
@@ -448,7 +448,7 @@ app.post("/api/vendor/menu", vendorOnly, async (req, res) => {
 app.get("/api/vendor/menu", vendorOnly, async (req, res) => {
   try {
     const items = await menuItems
-      .find({ vendorId: { $in: vendorIdValues(req.user.id) } })
+      .find({ vendorId: { $in: idValues(req.user.id) } })
       .sort({ createdAt: -1, _id: -1 })
       .toArray();
 
@@ -512,6 +512,222 @@ app.delete("/api/vendor/menu/:id", vendorOnly, async (req, res) => {
   } catch (error) {
     console.error("Delete menu item error:", error);
     res.status(500).json({ message: "Failed to delete menu item" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Customer order routes (customers only)
+// ---------------------------------------------------------------------------
+
+// Orders in these statuses no longer block a new order for the same item + date
+const INACTIVE_ORDER_STATUSES = ["cancelled", "rejected", "completed", "delivered"];
+const customerOnly = [verifyToken, checkNotBlocked, requireRole("customer")];
+
+const vendorProjection = {
+  _id: 1,
+  name: 1,
+  email: 1,
+  businessName: 1,
+  image: 1,
+};
+
+// POST /api/orders — place an order for an approved menu item
+app.post("/api/orders", customerOnly, async (req, res) => {
+  try {
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    const { itemId, deliveryDate, deliveryAddress, message } = body;
+
+    if (typeof itemId !== "string" || !OBJECT_ID_RE.test(itemId)) {
+      return res.status(400).json({ message: "Invalid menu item ID" });
+    }
+
+    const errors = [];
+    const deliveryDateValue =
+      typeof deliveryDate === "string" ? deliveryDate.trim() : "";
+    if (!deliveryDateValue || Number.isNaN(Date.parse(deliveryDateValue))) {
+      errors.push("deliveryDate");
+    }
+
+    const deliveryAddressValue =
+      typeof deliveryAddress === "string" ? deliveryAddress.trim() : "";
+    if (!deliveryAddressValue) {
+      errors.push("deliveryAddress");
+    }
+
+    if (
+      message !== undefined &&
+      message !== null &&
+      typeof message !== "string"
+    ) {
+      errors.push("message");
+    }
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        message: `Missing or invalid required fields: ${errors.join(", ")}`,
+      });
+    }
+
+    const item = await menuItems.findOne({ _id: new ObjectId(itemId) });
+    if (!item) {
+      return res.status(404).json({ message: "Menu item not found" });
+    }
+
+    if (item.status !== "approved") {
+      return res
+        .status(400)
+        .json({ message: "Menu item is not approved for ordering" });
+    }
+
+    const itemVendorId = item.vendorId?._id ?? item.vendorId;
+    if (itemVendorId != null && String(itemVendorId) === req.user.id) {
+      return res
+        .status(403)
+        .json({ message: "You cannot order your own menu item" });
+    }
+
+    // Prevent duplicate active orders for the same item and delivery date
+    const existingOrder = await orders.findOne({
+      itemId: { $in: idValues(itemId) },
+      customerId: { $in: idValues(req.user.id) },
+      deliveryDate: deliveryDateValue,
+      status: { $nin: INACTIVE_ORDER_STATUSES },
+    });
+
+    if (existingOrder) {
+      return res.status(409).json({
+        message:
+          "You already have an active order for this item on this delivery date",
+      });
+    }
+
+    const now = new Date();
+    const newOrder = {
+      itemId: item._id,
+      vendorId: itemVendorId ?? null,
+      customerId: OBJECT_ID_RE.test(req.user.id)
+        ? new ObjectId(req.user.id)
+        : req.user.id,
+      customerEmail: req.user.email,
+      itemName: item.name ?? item.itemName ?? "",
+      image: item.image ?? "",
+      price: item.price,
+      deliveryDate: deliveryDateValue,
+      deliveryAddress: deliveryAddressValue,
+      message: typeof message === "string" ? message.trim() : "",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await orders.insertOne(newOrder);
+
+    res.status(201).json({
+      message: "Order placed successfully",
+      order: { _id: result.insertedId, ...newOrder },
+    });
+  } catch (error) {
+    console.error("Create order error:", error);
+    res.status(500).json({ message: "Failed to place order" });
+  }
+});
+
+// GET /api/orders/customer — the logged-in customer's orders with item + vendor info
+app.get("/api/orders/customer", customerOnly, async (req, res) => {
+  try {
+    const customerOrders = await orders
+      .find({ customerId: { $in: idValues(req.user.id) } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    if (customerOrders.length === 0) {
+      return res.status(200).json([]);
+    }
+
+    const itemIds = new Set();
+    const vendorIds = new Set();
+
+    for (const order of customerOrders) {
+      if (order.itemId != null) itemIds.add(String(order.itemId));
+      if (order.vendorId != null) vendorIds.add(String(order.vendorId));
+    }
+
+    const itemQueryIds = [...itemIds].flatMap((id) => idValues(id));
+    const vendorQueryIds = [...vendorIds].flatMap((id) => idValues(id));
+
+    const [itemDocs, vendorDocs] = await Promise.all([
+      itemQueryIds.length > 0
+        ? menuItems.find({ _id: { $in: itemQueryIds } }).toArray()
+        : Promise.resolve([]),
+      vendorQueryIds.length > 0
+        ? user
+            .find(
+              { _id: { $in: vendorQueryIds } },
+              { projection: vendorProjection },
+            )
+            .toArray()
+        : Promise.resolve([]),
+    ]);
+
+    const itemMap = new Map(itemDocs.map((doc) => [String(doc._id), doc]));
+    const vendorMap = new Map(vendorDocs.map((doc) => [String(doc._id), doc]));
+
+    const populatedOrders = customerOrders.map((order) => ({
+      ...order,
+      item: itemMap.get(String(order.itemId)) ?? null,
+      vendor: vendorMap.get(String(order.vendorId)) ?? null,
+    }));
+
+    res.status(200).json(populatedOrders);
+  } catch (error) {
+    console.error("Get customer orders error:", error);
+    res.status(500).json({ message: "Failed to fetch orders" });
+  }
+});
+
+// PATCH /api/orders/:id/cancel — cancel own pending order
+app.patch("/api/orders/:id/cancel", customerOnly, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    const order = await orders.findOne({ _id: new ObjectId(id) });
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    if (String(order.customerId) !== req.user.id) {
+      return res
+        .status(403)
+        .json({ message: "You do not have permission to cancel this order" });
+    }
+
+    if (order.status !== "pending") {
+      return res
+        .status(400)
+        .json({ message: "Only pending orders can be cancelled" });
+    }
+
+    const updatedAt = new Date();
+    await orders.updateOne(
+      { _id: order._id },
+      { $set: { status: "cancelled", updatedAt } },
+    );
+
+    res.status(200).json({
+      message: "Order cancelled successfully",
+      order: { ...order, status: "cancelled", updatedAt },
+    });
+  } catch (error) {
+    console.error("Cancel order error:", error);
+    res.status(500).json({ message: "Failed to cancel order" });
   }
 });
 
