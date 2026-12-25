@@ -817,6 +817,95 @@ app.patch("/api/orders/:id/status", vendorOnly, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Profile route (customers and vendors)
+// ---------------------------------------------------------------------------
+
+const profileOnly = [
+  verifyToken,
+  checkNotBlocked,
+  requireRole("customer", "vendor"),
+];
+
+// PATCH /api/profile — update own name/image; vendors can also update businessName
+app.patch("/api/profile", profileOnly, async (req, res) => {
+  try {
+    const rawBody =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+
+    // Only the profile fields below are ever applied. Privileged/account
+    // fields such as role, isBlocked and subscriptionPlan are explicitly
+    // ignored even if present in the request body.
+    const { name, image, businessName } = rawBody;
+
+    const updates = {};
+    const errors = [];
+
+    if (name !== undefined) {
+      if (typeof name !== "string" || !name.trim()) {
+        errors.push("name");
+      } else {
+        updates.name = name.trim();
+      }
+    }
+
+    if (image !== undefined) {
+      if (typeof image !== "string") {
+        errors.push("image");
+      } else {
+        updates.image = image.trim();
+      }
+    }
+
+    // businessName is vendor-only; customers cannot change it
+    if (req.user.role === "vendor" && businessName !== undefined) {
+      if (typeof businessName !== "string") {
+        errors.push("businessName");
+      } else {
+        updates.businessName = businessName.trim();
+      }
+    }
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        message: `Invalid values for: ${errors.join(", ")}`,
+      });
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        message: "No valid fields provided to update",
+      });
+    }
+
+    updates.updatedAt = new Date();
+
+    const result = await user.updateOne(
+      { _id: { $in: idValues(req.user.id) } },
+      { $set: updates },
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const updatedUser = await findUserById(req.user.id);
+    if (!updatedUser) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.status(200).json({
+      message: "Profile updated successfully",
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Update profile error:", error);
+    res.status(500).json({ message: "Failed to update profile" });
+  }
+});
+
 if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
