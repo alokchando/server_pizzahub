@@ -199,6 +199,14 @@ app.get("/api/auth/me", verifyToken, (req, res) => {
 // Mount Better Auth before express.json() so it can read the raw request body
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
+// Stripe webhook needs the raw request body for signature verification, so it
+// must be registered before the global express.json() body parser below.
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  stripeWebhookHandler,
+);
+
 app.use(express.json());
 
 // Health check
@@ -1164,6 +1172,9 @@ const vendorPaymentsOnly = [verifyToken, checkNotBlocked, requireRole("vendor")]
 
 const PREMIUM_PLAN_PRICE_CENTS = 999;
 const PREMIUM_PLAN_CURRENCY = "usd";
+// Premium is sold as a lifetime membership. Use a far-future expiry rather
+// than a short billing period.
+const PREMIUM_LIFETIME_MS = 100 * 365 * 24 * 60 * 60 * 1000;
 
 let stripeClient = null;
 let stripeClientKey = null;
@@ -1181,6 +1192,140 @@ function getStripeClient() {
     stripeClientKey = secretKey;
   }
   return stripeClient;
+}
+
+// POST /api/payments/webhook — Stripe sends events here. The route is public
+// but every event is authenticated with the stripe-signature header.
+async function stripeWebhookHandler(req, res) {
+  try {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      return res.status(500).json({ message: "Stripe is not configured" });
+    }
+
+    let webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    // In tests a module-mocked Stripe may be used without configuring a secret.
+    if (!webhookSecret && process.env.NODE_ENV === "test") {
+      webhookSecret = "whsec_test_placeholder";
+    }
+    if (!webhookSecret) {
+      return res
+        .status(500)
+        .json({ message: "Stripe webhook secret is not configured" });
+    }
+
+    const rawSignature = req.headers["stripe-signature"];
+    const signature = Array.isArray(rawSignature)
+      ? rawSignature[0]
+      : rawSignature;
+    if (!signature) {
+      return res
+        .status(400)
+        .json({ message: "Missing stripe-signature header" });
+    }
+
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        webhookSecret,
+      );
+    } catch (error) {
+      console.error("Stripe webhook signature verification failed:", error);
+      return res
+        .status(400)
+        .json({ message: "Invalid Stripe webhook signature" });
+    }
+
+    const now = new Date();
+
+    if (event.type === "checkout.session.completed") {
+      const session = event.data?.object ?? {};
+      const rawVendorId =
+        session.metadata?.vendorId ?? session.client_reference_id ?? null;
+      const vendorId = rawVendorId != null ? String(rawVendorId) : null;
+
+      if (!vendorId) {
+        console.warn(
+          "checkout.session.completed event is missing a vendorId",
+        );
+        return res.status(200).json({ received: true });
+      }
+
+      const amountTotal =
+        typeof session.amount_total === "number"
+          ? session.amount_total
+          : PREMIUM_PLAN_PRICE_CENTS;
+      const currency = session.currency ?? PREMIUM_PLAN_CURRENCY;
+      const paymentStatus = session.payment_status ?? "paid";
+
+      const transaction = {
+        vendorId,
+        stripeSessionId: session.id ?? null,
+        sessionId: session.id ?? null,
+        stripeEventId: event.id ?? null,
+        type: event.type,
+        eventType: event.type,
+        plan: session.metadata?.plan ?? "premium",
+        amount: amountTotal,
+        amountTotal,
+        currency,
+        status: paymentStatus,
+        paymentStatus,
+        customerEmail:
+          session.customer_details?.email ?? session.customer_email ?? null,
+        updatedAt: now,
+      };
+
+      // Upsert so Stripe retries do not create duplicate transactions.
+      await transactions.updateOne(
+        { stripeSessionId: transaction.stripeSessionId },
+        {
+          $set: transaction,
+          $setOnInsert: { createdAt: now },
+        },
+        { upsert: true },
+      );
+
+      const subscriptionExpiresAt = new Date(
+        now.getTime() + PREMIUM_LIFETIME_MS,
+      );
+
+      await user.updateOne(
+        { _id: { $in: idValues(vendorId) } },
+        {
+          $set: {
+            subscriptionPlan: "premium",
+            subscriptionExpiresAt,
+            updatedAt: now,
+          },
+        },
+      );
+    } else if (event.type === "customer.subscription.deleted") {
+      const subscription = event.data?.object ?? {};
+      const rawVendorId = subscription.metadata?.vendorId ?? null;
+      const vendorId = rawVendorId != null ? String(rawVendorId) : null;
+
+      if (vendorId) {
+        await user.updateOne(
+          { _id: { $in: idValues(vendorId) } },
+          {
+            $set: {
+              subscriptionPlan: "free",
+              subscriptionExpiresAt: null,
+              updatedAt: now,
+            },
+          },
+        );
+      }
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook error:", error);
+    return res.status(500).json({ message: "Failed to process webhook" });
+  }
 }
 
 // POST /api/payments/create-checkout-session — start Stripe Checkout for
