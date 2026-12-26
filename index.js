@@ -7,6 +7,7 @@ import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import { jwt } from "better-auth/plugins";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -1154,6 +1155,109 @@ app.get("/api/admin/transactions", adminOnly, async (req, res) => {
     res.status(500).json({ message: "Failed to fetch transactions" });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Payments routes (vendors only)
+// ---------------------------------------------------------------------------
+
+const vendorPaymentsOnly = [verifyToken, checkNotBlocked, requireRole("vendor")];
+
+const PREMIUM_PLAN_PRICE_CENTS = 999;
+const PREMIUM_PLAN_CURRENCY = "usd";
+
+let stripeClient = null;
+let stripeClientKey = null;
+
+function getStripeClient() {
+  let secretKey = process.env.STRIPE_SECRET_KEY;
+  // In tests a module-mocked Stripe may be used without configuring a key.
+  if (!secretKey && process.env.NODE_ENV === "test") {
+    secretKey = "sk_test_placeholder";
+  }
+  if (!secretKey) return null;
+
+  if (!stripeClient || stripeClientKey !== secretKey) {
+    stripeClient = new Stripe(secretKey);
+    stripeClientKey = secretKey;
+  }
+  return stripeClient;
+}
+
+// POST /api/payments/create-checkout-session — start Stripe Checkout for
+// the Premium plan. This route only creates the checkout session; it must
+// never activate Premium or modify the vendor/subscription records.
+app.post(
+  "/api/payments/create-checkout-session",
+  vendorPaymentsOnly,
+  async (req, res) => {
+    try {
+      const stripe = getStripeClient();
+      if (!stripe) {
+        return res.status(500).json({ message: "Stripe is not configured" });
+      }
+
+      const clientOrigin = (
+        process.env.CLIENT_ORIGIN || "http://localhost:5173"
+      ).replace(/\/+$/, "");
+
+      const successUrl =
+        process.env.STRIPE_SUCCESS_URL ||
+        `${clientOrigin}/subscription/success?session_id={CHECKOUT_SESSION_ID}`;
+      const cancelUrl =
+        process.env.STRIPE_CANCEL_URL ||
+        `${clientOrigin}/checkout?canceled=true`;
+
+      // Always derive the vendor identity from the authenticated user,
+      // never from request-body fields.
+      const vendorId = String(req.user.id);
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        client_reference_id: vendorId,
+        customer_email: req.user.email,
+        metadata: {
+          vendorId,
+          plan: "premium",
+        },
+        line_items: [
+          {
+            price_data: {
+              currency: PREMIUM_PLAN_CURRENCY,
+              unit_amount: PREMIUM_PLAN_PRICE_CENTS,
+              product_data: {
+                name: "PizzHub Premium Plan",
+                description: "Lifetime Premium vendor membership",
+              },
+            },
+            quantity: 1,
+          },
+        ],
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+      });
+
+      if (!session?.url) {
+        return res.status(502).json({
+          message: "Stripe Checkout session URL was not generated",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Checkout session created successfully",
+        id: session.id,
+        sessionId: session.id,
+        url: session.url,
+        checkoutUrl: session.url,
+      });
+    } catch (error) {
+      console.error("Create checkout session error:", error);
+      res.status(500).json({
+        message: "Failed to create checkout session",
+      });
+    }
+  },
+);
 
 if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
