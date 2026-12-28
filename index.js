@@ -11,15 +11,29 @@ import Stripe from "stripe";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || "http://localhost:5173";
-const BASE_URL = (
-  process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`
-).replace(/\/+$/, "");
 
-// Middleware
+const normalizeOrigin = (value) =>
+  typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+
+// Production frontend origin. CLIENT_ORIGIN remains a backwards-compatible
+// fallback for deployments that have not switched to CLIENT_URL yet.
+const CLIENT_URL =
+  normalizeOrigin(process.env.CLIENT_URL) ||
+  normalizeOrigin(process.env.CLIENT_ORIGIN);
+
+const ALLOWED_ORIGINS = [
+  ...new Set(["http://localhost:3000", CLIENT_URL].filter(Boolean)),
+];
+
+const BASE_URL = normalizeOrigin(
+  process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`,
+);
+
+// Middleware (registered before every route, including /api/auth/*, so
+// credentialed preflight and error responses always carry CORS headers).
 app.use(
   cors({
-    origin: CLIENT_ORIGIN,
+    origin: ALLOWED_ORIGINS,
     credentials: true,
   }),
 );
@@ -48,7 +62,15 @@ const transactions = db.collection("transactions");
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: process.env.BETTER_AUTH_SECRET,
-  trustedOrigins: [CLIENT_ORIGIN],
+  trustedOrigins: ALLOWED_ORIGINS,
+  advanced: {
+    // Session cookies are sent from the Vercel client origin to the Vercel
+    // server origin, so they must be cross-site (SameSite=None; Secure).
+    defaultCookieAttributes: {
+      sameSite: "none",
+      secure: true,
+    },
+  },
   database: mongodbAdapter(db),
   emailAndPassword: {
     enabled: true,
@@ -1398,9 +1420,7 @@ app.post(
         return res.status(500).json({ message: "Stripe is not configured" });
       }
 
-      const clientOrigin = (
-        process.env.CLIENT_ORIGIN || "http://localhost:5173"
-      ).replace(/\/+$/, "");
+      const clientOrigin = CLIENT_URL || "http://localhost:3000";
 
       const successUrl =
         process.env.STRIPE_SUCCESS_URL ||
