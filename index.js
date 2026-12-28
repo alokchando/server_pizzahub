@@ -52,6 +52,8 @@ export const auth = betterAuth({
   database: mongodbAdapter(db),
   emailAndPassword: {
     enabled: true,
+    // Matches the /sign-up form rule (minimum 6 characters).
+    minPasswordLength: 6,
   },
   socialProviders: {
     google: {
@@ -60,6 +62,22 @@ export const auth = betterAuth({
     },
   },
   plugins: [jwt()],
+  databaseHooks: {
+    user: {
+      create: {
+        // Public sign-up may only create customers or vendors. Any other
+        // requested role (including "admin") falls back to "customer".
+        before: async (newUser) => {
+          const requestedRole =
+            typeof newUser.role === "string"
+              ? newUser.role.trim().toLowerCase()
+              : "";
+          const safeRole = requestedRole === "vendor" ? "vendor" : "customer";
+          return { data: { ...newUser, role: safeRole } };
+        },
+      },
+    },
+  },
   user: {
     additionalFields: {
       role: {
@@ -217,6 +235,13 @@ app.get("/", (req, res) => {
   });
 });
 
+const MENU_VENDOR_PROJECTION = {
+  _id: 1,
+  name: 1,
+  businessName: 1,
+  image: 1,
+};
+
 // GET /api/menu — approved menu items with optional filters
 app.get("/api/menu", async (req, res) => {
   try {
@@ -265,7 +290,39 @@ app.get("/api/menu", async (req, res) => {
     }
 
     const items = await menuItems.find(filter).sort(sortOption).toArray();
-    res.status(200).json(items);
+
+    // Attach public vendor details so menu cards can show the kitchen name
+    // without a second request per item. Never expose vendor emails here.
+    const vendorIds = new Set();
+    for (const item of items) {
+      const rawVendorId = item.vendorId?._id ?? item.vendorId;
+      if (rawVendorId != null) vendorIds.add(String(rawVendorId));
+    }
+
+    const vendorQueryIds = [...vendorIds].flatMap((id) => idValues(id));
+    const vendors =
+      vendorQueryIds.length > 0
+        ? await user
+            .find(
+              { _id: { $in: vendorQueryIds } },
+              { projection: MENU_VENDOR_PROJECTION },
+            )
+            .toArray()
+        : [];
+    const vendorMap = new Map(vendors.map((vendor) => [String(vendor._id), vendor]));
+
+    const itemsWithVendors = items.map((item) => {
+      const rawVendorId = item.vendorId?._id ?? item.vendorId;
+      return {
+        ...item,
+        vendor:
+          rawVendorId != null
+            ? (vendorMap.get(String(rawVendorId)) ?? null)
+            : null,
+      };
+    });
+
+    res.status(200).json(itemsWithVendors);
   } catch (error) {
     console.error("Get menu error:", error);
     res.status(500).json({ message: "Failed to fetch menu items" });
