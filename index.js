@@ -351,7 +351,7 @@ app.get("/api/menu", async (req, res) => {
   }
 });
 
-// GET /api/menu/:id — single menu item with vendor info
+// GET /api/menu/:id — single approved menu item with vendor info (public)
 app.get("/api/menu/:id", async (req, res) => {
   try {
     const { id } = req.params;
@@ -360,7 +360,10 @@ app.get("/api/menu/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid menu item ID" });
     }
 
-    const item = await menuItems.findOne({ _id: new ObjectId(id) });
+    const item = await menuItems.findOne({
+      _id: new ObjectId(id),
+      status: "approved",
+    });
     if (!item) {
       return res.status(404).json({ message: "Menu item not found" });
     }
