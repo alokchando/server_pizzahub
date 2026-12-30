@@ -1,12 +1,17 @@
+import "dotenv/config";
 import { MongoClient } from "mongodb";
+import { hashPassword } from "better-auth/crypto";
 
 const uri = process.env.MONGODB_URI;
 const dbName = process.env.DB_NAME || "pizzahub";
 
 if (!uri) {
-  console.error("Error: MONGODB_URI is not set in this terminal session.");
+  console.error("Error: MONGODB_URI is not set in .env or terminal session.");
   process.exit(1);
 }
+
+const ADMIN_EMAIL = "admin@gmail.com";
+const ADMIN_PASS = "12345678";
 
 async function seed() {
   const client = new MongoClient(uri);
@@ -14,47 +19,104 @@ async function seed() {
     await client.connect();
     const db = client.db(dbName);
 
-    const usersCol = db.collection("user"); // Better Auth default collection
+    const usersCol = db.collection("user");
+    const accountsCol = db.collection("account");
     const menuCol = db.collection("menuItems");
     const ordersCol = db.collection("orders");
     const txCol = db.collection("transactions");
 
-    // 1. Grab existing vendor/customer IDs if you already signed up via the UI
+    // 1. Seed or promote Admin user (with Better Auth credential account)
+    let admin = await usersCol.findOne({ email: ADMIN_EMAIL });
+    const now = new Date();
+
+    if (!admin) {
+      const adminRes = await usersCol.insertOne({
+        name: "PizzaHub Admin",
+        email: ADMIN_EMAIL,
+        emailVerified: true,
+        image: "",
+        role: "admin",
+        isBlocked: false,
+        subscriptionPlan: "free",
+        createdAt: now,
+        updatedAt: now,
+      });
+      admin = { _id: adminRes.insertedId };
+      console.log(`Created admin user: ${ADMIN_EMAIL}`);
+    } else {
+      await usersCol.updateOne(
+        { _id: admin._id },
+        { $set: { role: "admin", isBlocked: false, updatedAt: now } }
+      );
+      console.log(`Promoted existing user to admin: ${ADMIN_EMAIL}`);
+    }
+
+    const adminUserId = admin._id.toString();
+    const hashedPassword = await hashPassword(ADMIN_PASS);
+    const existingAdminAccount = await accountsCol.findOne({
+      userId: adminUserId,
+      providerId: "credential",
+    });
+
+    if (!existingAdminAccount) {
+      await accountsCol.insertOne({
+        accountId: adminUserId,
+        providerId: "credential",
+        userId: adminUserId,
+        password: hashedPassword,
+        createdAt: now,
+        updatedAt: now,
+      });
+      console.log(`Linked password credential for ${ADMIN_EMAIL}`);
+    } else {
+      await accountsCol.updateOne(
+        { _id: existingAdminAccount._id },
+        { $set: { password: hashedPassword, updatedAt: now } }
+      );
+      console.log(`Updated password credential for ${ADMIN_EMAIL}`);
+    }
+
+    // 2. Grab existing vendor/customer IDs or create fallbacks
     let vendor = await usersCol.findOne({ role: "vendor" });
     let customer = await usersCol.findOne({ role: "customer" });
 
-    // Fallback fake users (sign up real vendor/customer accounts via UI for login testing)
     if (!vendor) {
       const res = await usersCol.insertOne({
         name: "Bella Napoli Kitchen",
         email: "vendor@pizzahub.test",
+        emailVerified: true,
         image: "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=400",
         role: "vendor",
         isBlocked: false,
         businessName: "Bella Napoli",
         subscriptionPlan: "premium",
         subscriptionExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        createdAt: new Date(),
+        createdAt: now,
+        updatedAt: now,
       });
       vendor = { _id: res.insertedId };
+      console.log("Created fallback vendor user.");
     }
 
     if (!customer) {
       const res = await usersCol.insertOne({
         name: "Alok Customer",
         email: "customer@pizzahub.test",
+        emailVerified: true,
         image: "",
         role: "customer",
         isBlocked: false,
-        createdAt: new Date(),
+        createdAt: now,
+        updatedAt: now,
       });
       customer = { _id: res.insertedId };
+      console.log("Created fallback customer user.");
     }
 
     const vendorId = vendor._id.toString();
     const customerId = customer._id.toString();
 
-    // 2. Seed 8 Menu Items (7 approved across all 6 categories + 1 pending for Admin queue)
+    // 3. Seed Menu Items (idempotent check by itemName)
     const sampleItems = [
       {
         vendorId,
@@ -65,7 +127,7 @@ async function seed() {
         location: "Sylhet",
         images: ["https://images.unsplash.com/photo-1574071318508-1cdbab80d002?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -76,7 +138,7 @@ async function seed() {
         location: "Dhaka",
         images: ["https://images.unsplash.com/photo-1511689660979-10d2b1aada49?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -87,7 +149,7 @@ async function seed() {
         location: "Sylhet",
         images: ["https://images.unsplash.com/photo-1628840042765-356cda07504e?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -98,7 +160,7 @@ async function seed() {
         location: "Chattogram",
         images: ["https://images.unsplash.com/photo-1513104890138-7c749659a591?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -109,7 +171,7 @@ async function seed() {
         location: "Dhaka",
         images: ["https://images.unsplash.com/photo-1573140247632-f8fd74997d5c?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -120,7 +182,7 @@ async function seed() {
         location: "Sylhet",
         images: ["https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -131,7 +193,7 @@ async function seed() {
         location: "Dhaka",
         images: ["https://images.unsplash.com/photo-1534308983496-4fabb1a015ee?w=800"],
         status: "approved",
-        createdAt: new Date(),
+        createdAt: now,
       },
       {
         vendorId,
@@ -142,50 +204,84 @@ async function seed() {
         location: "Moulvibazar",
         images: ["https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=800"],
         status: "pending",
-        createdAt: new Date(),
+        createdAt: now,
       },
     ];
 
-    const menuRes = await menuCol.insertMany(sampleItems);
-    const firstItemId = menuRes.insertedIds[0].toString();
+    let insertedMenu = 0;
+    for (const item of sampleItems) {
+      const exists = await menuCol.findOne({ itemName: item.itemName });
+      if (!exists) {
+        await menuCol.insertOne(item);
+        insertedMenu++;
+      }
+    }
+    console.log(`Menu items inserted: ${insertedMenu} (skipped ${sampleItems.length - insertedMenu} existing)`);
 
-    // 3. Seed Sample Orders
-    await ordersCol.insertMany([
-      {
-        itemId: firstItemId,
+    const firstItem = await menuCol.findOne({ status: "approved" });
+    const firstItemId = firstItem ? firstItem._id.toString() : "";
+
+    // 4. Seed Sample Orders (only if orders collection is empty)
+    const existingOrders = await ordersCol.countDocuments();
+    if (existingOrders === 0 && firstItemId) {
+      await ordersCol.insertMany([
+        {
+          itemId: firstItemId,
+          vendorId,
+          customerId,
+          deliveryDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split("T")[0],
+          deliveryAddress: "123 Station Road, Moulvibazar",
+          message: "Extra chili flakes please.",
+          status: "pending",
+          createdAt: now,
+        },
+        {
+          itemId: firstItemId,
+          vendorId,
+          customerId,
+          deliveryDate: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString().split("T")[0],
+          deliveryAddress: "45 Zindabazar, Sylhet",
+          message: "Ring the bell on arrival.",
+          status: "accepted",
+          createdAt: now,
+        },
+        {
+          itemId: firstItemId,
+          vendorId,
+          customerId,
+          deliveryDate: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split("T")[0],
+          deliveryAddress: "78 Banani, Dhaka",
+          message: "Leave at the front desk.",
+          status: "delivered",
+          createdAt: now,
+        },
+      ]);
+      console.log("Inserted 3 sample orders.");
+    } else {
+      console.log(`Skipped orders (${existingOrders} already exist).`);
+    }
+
+    // 5. Seed Sample Transaction (idempotent by stripeSessionId)
+    const txSessionId = "cs_test_seed_123456789";
+    const existingTx = await txCol.findOne({ stripeSessionId: txSessionId });
+    if (!existingTx) {
+      await txCol.insertOne({
         vendorId,
-        customerId,
-        deliveryDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split("T")[0],
-        deliveryAddress: "123 Station Road, Moulvibazar",
-        message: "Extra chili flakes please.",
-        status: "pending",
-        createdAt: new Date(),
-      },
-      {
-        itemId: firstItemId,
-        vendorId,
-        customerId,
-        deliveryDate: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString().split("T")[0],
-        deliveryAddress: "45 Zindabazar, Sylhet",
-        message: "Ring the bell on arrival.",
-        status: "accepted",
-        createdAt: new Date(),
-      },
-    ]);
+        plan: "premium",
+        amount: 29.0,
+        currency: "usd",
+        stripeSessionId: txSessionId,
+        stripeSubscriptionId: "sub_test_seed_987654321",
+        status: "paid",
+        createdAt: now,
+      });
+      console.log("Inserted sample transaction.");
+    } else {
+      console.log("Skipped sample transaction (already exists).");
+    }
 
-    // 4. Seed Sample Transaction (for Admin Transactions table)
-    await txCol.insertOne({
-      vendorId,
-      plan: "premium",
-      amount: 29.0,
-      currency: "usd",
-      stripeSessionId: "cs_test_seed_123456789",
-      stripeSubscriptionId: "sub_test_seed_987654321",
-      status: "paid",
-      createdAt: new Date(),
-    });
-
-    console.log("Seed completed successfully!");
+    console.log("\nSeed completed successfully!");
+    console.log(`Admin login -> Email: ${ADMIN_EMAIL} | Password: ${ADMIN_PASS}`);
   } catch (err) {
     console.error("Seed error:", err);
   } finally {
